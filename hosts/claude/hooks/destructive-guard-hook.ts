@@ -42,6 +42,12 @@ const GSTACK_ROOT = path.join(import.meta.dir, '..', '..', '..');
 const CHECK = path.join(GSTACK_ROOT, 'careful', 'bin', 'check-careful.sh');
 /** The parsed fields ride in one environment variable set for the script alone; a longer command is left for it to read from the JSON. */
 const MAX_FIELDS_BYTES = 32768;
+/** Windows caps one variable at 32767 characters and re-encodes it, so only shorter plain ASCII travels that way there. */
+const MAX_WINDOWS_FIELDS = 16384;
+export function fieldsFitEnv(frame: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === 'win32') return frame.length <= MAX_WINDOWS_FIELDS && /^[ -~\n\t]*$/.test(frame);
+  return Buffer.byteLength(frame) <= MAX_FIELDS_BYTES;
+}
 /** Host registers destructive-guard hooks with a 10s limit; keep stdin + classifier + session-kind strictly inside it. */
 export const GUARD_HOOK_BUDGET_MS = 9200;
 export const MAX_STDIN_BYTES = 2 * 1024 * 1024;
@@ -255,8 +261,8 @@ export async function carefulDecision(
     const payload = input === undefined ? null : parseHookPayload(typeof input === 'string' ? new TextEncoder().encode(input) : input);
     if (payload) {
       if (carefulFastAllow(payload, GSTACK_ROOT)) return { decision: {} };
-      const fields = process.platform === 'win32' ? null : hookFields(payload, ['command']);
-      if (fields && Buffer.byteLength(fields.frame) <= MAX_FIELDS_BYTES) {
+      const fields = hookFields(payload, ['command']);
+      if (fields && fieldsFitEnv(fields.frame)) {
         args = [HOOK_FIELDS_FLAG];
         childEnv = { ...childEnv, [HOOK_FIELDS_ENV]: fields.frame };
       }

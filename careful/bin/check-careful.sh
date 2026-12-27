@@ -17,7 +17,15 @@ INPUT=$(cat)
 
 # Shared JSON helpers (extractor + encoder) — one copy for careful AND freeze.
 # See hook-extract.sh for the drift history that motivated the shared file.
-_HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+case "${BASH_SOURCE[0]}" in
+  *\\*|*/) _HOOK_DIR= ;;
+  ?*/*)
+    _HOOK_DIR="$(cd "${BASH_SOURCE[0]%/*}" && pwd)" ;; # no dirname process (slow to start on Windows)
+  *) _HOOK_DIR= ;;
+esac
+if [ -z "$_HOOK_DIR" ]; then
+  _HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 # shellcheck source=careful/bin/hook-extract.sh
 # bash treats `.` on a MISSING file as fatal non-interactively; a partial
 # install must degrade to an ASK (this is the ask-tier hook), never silence.
@@ -99,8 +107,26 @@ fi
 # fail toward an ask, never toward silence, which Claude Code reads as allow.
 trap '_careful_rc=$?; if [ "$_careful_rc" -ne 0 ]; then gstack_hook_decision ask "[careful] The destructive-command check failed on this command (exit $_careful_rc), so it could not be checked. Approve only if you know what it does."; exit 0; fi' EXIT
 
+# _careful_lower VAR TEXT: sets VAR to TEXT in lowercase. Plain ASCII needs no
+# process on bash 4+; other text, and bash 3.2, go through tr as before.
+# A tr that fails returns its status, so the trap above still asks.
+_careful_is_ascii() {
+  local LC_ALL=C
+  case "$1" in *[![:ascii:]]*) return 1 ;; esac
+}
+_careful_lower() {
+  local _cl_text
+  if [ "${BASH_VERSINFO[0]}" -ge 4 ] && _careful_is_ascii "$2"; then
+    local LC_ALL=C
+    _cl_text="${2,,}"
+  else
+    _cl_text=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]') || return
+  fi
+  printf -v "$1" '%s' "$_cl_text"
+}
+
 # Normalize: lowercase for case-insensitive SQL matching
-CMD_LOWER=$(printf '%s' "$CMD" | tr '[:upper:]' '[:lower:]')
+_careful_lower CMD_LOWER "$CMD"
 
 # --- Shell-obfuscation tripwire ---
 # Every check below inspects the command as a STRING, but bash executes what the
@@ -114,7 +140,8 @@ CMD_LOWER=$(printf '%s' "$CMD" | tr '[:upper:]' '[:lower:]')
 # shell. Rather than try to out-parse bash, treat these splitting/decoding
 # primitives as a reason to ask: they are vanishingly rare in commands a human
 # actually means to run unattended.
-if grep -qE '\$\{IFS\}|\$IFS|\$\(echo[^)]*base64[^)]*\)|base64[[:space:]]+(-d|--decode)[^|]*\|[[:space:]]*(sh|bash)' <<< "$CMD" 2>/dev/null; then
+# Every alternative needs the text IFS or base64, so grep starts only with one of them.
+if case "$CMD" in *IFS*|*base64*) true ;; *) false ;; esac && grep -qE '\$\{IFS\}|\$IFS|\$\(echo[^)]*base64[^)]*\)|base64[[:space:]]+(-d|--decode)[^|]*\|[[:space:]]*(sh|bash)' <<< "$CMD" 2>/dev/null; then
   # Stopping here means the rest was not read, a force-push to main included.
   if [ "${GSTACK_GUARD_RECOVERY:-0}" = 1 ]; then
     gstack_hook_decision ask "[careful] The destructive-command check failed on this command (Bun is not on PATH, and shell obfuscation, IFS word-splitting or base64-to-shell, hides what it does), so it could not be checked. Approve only if you know what it does."
@@ -142,7 +169,7 @@ case "$CMD" in *git*commit*|*gh*) _MAYBE_COMMIT=1 ;; *) _MAYBE_COMMIT=0 ;; esac
 if [ "$_MAYBE_COMMIT" -eq 1 ] && [ -f "$_MASK_AWK" ]; then
   if _cmd_masked=$(printf '%s' "$CMD" | awk -f "$_MASK_AWK" 2>/dev/null); then
     CMD_MEDIUM="$_cmd_masked"
-    CMD_MEDIUM_LOWER=$(printf '%s' "$CMD_MEDIUM" | tr '[:upper:]' '[:lower:]')
+    _careful_lower CMD_MEDIUM_LOWER "$CMD_MEDIUM"
   fi
 fi
 
@@ -159,7 +186,7 @@ if [ "$TOOL_NAME" = PowerShell ] || { [ "${GSTACK_HOOK_IS_WINDOWS:-0}" = 1 ] && 
 if [ "$_MAYBE_SEARCH" -eq 1 ] && [ -f "$_HOOK_DIR/mask-search-pattern.awk" ]; then
   if _cmd_masked=$(printf '%s' "$CMD_MEDIUM" | LC_ALL=C awk -f "$_HOOK_DIR/mask-search-pattern.awk" 2>/dev/null) && [ -n "$_cmd_masked" ]; then
     CMD_MEDIUM="$_cmd_masked"
-    CMD_MEDIUM_LOWER=$(printf '%s' "$CMD_MEDIUM" | tr '[:upper:]' '[:lower:]')
+    _careful_lower CMD_MEDIUM_LOWER "$CMD_MEDIUM"
   fi
 fi
 
@@ -1606,7 +1633,9 @@ case "$CMD_MEDIUM" in
     # Every redirect written into /dev/ is read with no limit; past 64 folders
     # to look up on disk the scan stops and the command asks.
     if [[ $CMD_MEDIUM =~ $_RX_DISK_REDIR_ANY ]]; then
-      _rest=$(printf '%s\n' "$CMD_MEDIUM" | tr -d "\"'" | LC_ALL=C grep -oE "$_RX_DISK_REDIR" | LC_ALL=C sort -u) || _rest=""
+      # A tr that fails must reach the trap, which asks: "no match" is only grep's to say.
+      _rest=$(printf '%s\n' "$CMD_MEDIUM" | tr -d "\"'") || exit 1
+      _rest=$(printf '%s\n' "$_rest" | LC_ALL=C grep -oE "$_RX_DISK_REDIR" | LC_ALL=C sort -u) || _rest=""
     fi
     _RX_DEV_LINE=$'(^|\n)>[|]?[[:space:]]*/dev/'
     if [[ $_rest =~ $_RX_DEV_LINE ]]; then _HI_REDIR=1; fi
@@ -2110,13 +2139,13 @@ if [ -z "$WARN" ] && [ -n "$_LOSE_NOW" ]; then _careful_git_warn "$_LOSE_NOW"; f
 if [ -z "$WARN" ] && [ "$_PEND_N" -gt 0 ]; then _careful_pending; fi
 
 # kubectl delete
-if [ -z "$WARN" ] && grep -qE 'kubectl\s+delete' <<< "$CMD_MEDIUM" 2>/dev/null; then
+if [ -z "$WARN" ] && case "$CMD_MEDIUM" in *kubectl*) true ;; *) false ;; esac && grep -qE 'kubectl\s+delete' <<< "$CMD_MEDIUM" 2>/dev/null; then
   WARN="Destructive: kubectl delete removes Kubernetes resources. May impact production."
   PATTERN="kubectl_delete"
 fi
 
 # docker rm -f / docker system prune
-if [ -z "$WARN" ] && grep -qE 'docker\s+(rm\s+-f|system\s+prune)' <<< "$CMD_MEDIUM" 2>/dev/null; then
+if [ -z "$WARN" ] && case "$CMD_MEDIUM" in *docker*) true ;; *) false ;; esac && grep -qE 'docker\s+(rm\s+-f|system\s+prune)' <<< "$CMD_MEDIUM" 2>/dev/null; then
   WARN="Destructive: Docker force-remove or prune. May delete running containers or cached images."
   PATTERN="docker_destructive"
 fi
@@ -2178,7 +2207,16 @@ if [ -z "$WARN" ]; then
   # Short-circuit: resolving the project slug costs a subprocess + git call on
   # EVERY Bash command while /careful is active — only pay it when some
   # per-project pattern file actually exists anywhere.
-  _ANY_PROJ_PAT=$(find "$_GSTACK_HOME_DIR/projects" -maxdepth 2 -name careful-patterns.txt -print -quit 2>/dev/null || true)
+  # Globs, not find: no process. The dotted ones are the folders * leaves out.
+  # A linked folder is skipped before anything inside it is read, as find did.
+  _ANY_PROJ_PAT=""
+  set +f; shopt -u failglob; unset GLOBIGNORE
+  if [ ! -L "$_GSTACK_HOME_DIR/projects" ]; then
+    for _PD in "$_GSTACK_HOME_DIR/projects" "$_GSTACK_HOME_DIR"/projects/* "$_GSTACK_HOME_DIR"/projects/.[!.]* "$_GSTACK_HOME_DIR"/projects/..?*; do
+      if [ -L "$_PD" ]; then continue; fi
+      if [ -e "$_PD/careful-patterns.txt" ] || [ -L "$_PD/careful-patterns.txt" ]; then _ANY_PROJ_PAT="$_PD/careful-patterns.txt"; break; fi
+    done
+  fi
   if [ -n "$_ANY_PROJ_PAT" ]; then
     eval "$("$_HOOK_DIR/../../bin/gstack-slug" 2>/dev/null)" 2>/dev/null || true
     if [ -n "${SLUG:-}" ]; then
